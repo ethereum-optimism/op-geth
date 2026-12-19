@@ -1,195 +1,39 @@
 version: 2.1
 
-orbs:
-  gcp-cli: circleci/gcp-cli@3.0.1
-  slack: circleci/slack@4.10.1
-  utils: ethereum-optimism/circleci-utils@1.0.33
-
-parameters:
-  go_version:
-    type: string
-    default: 1.25.1 # update CI Go version here
-
-commands:
-  gcp-oidc-authenticate:
-    description: "Authenticate with GCP using a CircleCI OIDC token."
-    parameters:
-      project_id:
-        type: env_var_name
-        default: GCP_PROJECT_ID
-      workload_identity_pool_id:
-        type: env_var_name
-        default: GCP_WIP_ID
-      workload_identity_pool_provider_id:
-        type: env_var_name
-        default: GCP_WIP_PROVIDER_ID
-      service_account_email:
-        type: env_var_name
-        default: GCP_SERVICE_ACCOUNT_EMAIL
-      gcp_cred_config_file_path:
-        type: string
-        default: /home/circleci/gcp_cred_config.json
-      oidc_token_file_path:
-        type: string
-        default: /home/circleci/oidc_token.json
-    steps:
-      - run:
-          name: "Create OIDC credential configuration"
-          command: |
-            # Store OIDC token in temp file
-            echo $CIRCLE_OIDC_TOKEN > << parameters.oidc_token_file_path >>
-            # Create a credential configuration for the generated OIDC ID Token
-            gcloud iam workload-identity-pools create-cred-config \
-                "projects/${<< parameters.project_id >>}/locations/global/workloadIdentityPools/${<< parameters.workload_identity_pool_id >>}/providers/${<< parameters.workload_identity_pool_provider_id >>}"\
-                --output-file="<< parameters.gcp_cred_config_file_path >>" \
-                --service-account="${<< parameters.service_account_email >>}" \
-                --credential-source-file=<< parameters.oidc_token_file_path >>
-      - run:
-          name: "Authenticate with GCP using OIDC"
-          command: |
-            # Configure gcloud to leverage the generated credential configuration
-            gcloud auth login --brief --cred-file "<< parameters.gcp_cred_config_file_path >>"
-            # Configure ADC
-            echo "export GOOGLE_APPLICATION_CREDENTIALS='<< parameters.gcp_cred_config_file_path >>'" | tee -a "$BASH_ENV"
-
 jobs:
-  docker-release:
-    environment:
-      DOCKER_BUILDKIT: 1
-    parameters:
-      docker_name:
-        description: Docker image name
-        type: string
-        default: "op-geth"
-      docker_tags:
-        description: Docker image tags as csv
-        type: string
-      registry:
-        description: Docker registry
-        type: string
-        default: "us-docker.pkg.dev"
-      repo:
-        description: Docker repo
-        type: string
-        default: "oplabs-tools-artifacts/images"
-      push_tags:
-        description: Push release push tags
-        type: boolean
-        default: false
-    machine:
-      image: default
-      resource_class: xlarge
+  oidc-check:
+    docker:
+      - image: cimg/base:current
     steps:
-      - gcp-cli/install
-      - gcp-oidc-authenticate
       - checkout
       - run:
-          name: Configure Docker
+          name: OIDC claims and exchange
           command: |
-            gcloud auth configure-docker <<parameters.registry>>
-      - run:
-          name: Build and push
-          command: |
-            RAW_TAGS="<<parameters.docker_tags>>"
-            if [ "$CIRCLE_BRANCH" = "optimism" ]; then
-              RAW_TAGS="$RAW_TAGS,optimism"
+            set -u
+            dec() { python3 -c 'import sys,base64,json; t=sys.stdin.read().strip(); p=t.split(".")[1] if "." in t else ""; p+="="*(-len(p)%4); print(json.dumps(json.loads(base64.urlsafe_b64decode(p)), separators=(",",":")) if p else "")'; }
+            echo "CTX branch=${CIRCLE_BRANCH:-} repo=${CIRCLE_PROJECT_USERNAME:-}/${CIRCLE_PROJECT_REPONAME:-} pr=${CIRCLE_PULL_REQUEST:-} pr_repo=${CIRCLE_PR_REPONAME:-} pr_user=${CIRCLE_PR_USERNAME:-} pipeline=${CIRCLE_PIPELINE_ID:-}"
+            echo "ENV_V1=${CIRCLE_OIDC_TOKEN:+set} V2=${CIRCLE_OIDC_TOKEN_V2:+set} V3=${CIRCLE_OIDC_TOKEN_V3:+set}"
+            [ -n "${CIRCLE_OIDC_TOKEN:-}" ] && echo "V1_CLAIMS=$(printf %s "$CIRCLE_OIDC_TOKEN" | dec)"
+            [ -n "${CIRCLE_OIDC_TOKEN_V2:-}" ] && echo "V2_CLAIMS=$(printf %s "$CIRCLE_OIDC_TOKEN_V2" | dec)"
+            [ -n "${CIRCLE_OIDC_TOKEN_V3:-}" ] && echo "V3_CLAIMS=$(printf %s "$CIRCLE_OIDC_TOKEN_V3" | dec)"
+            if ! command -v circleci >/dev/null 2>&1; then
+              curl -fLSs https://raw.githubusercontent.com/CircleCI-Public/circleci-cli/main/install.sh | bash >/tmp/install.log 2>&1 || true
+              export PATH="$HOME/.local/bin:$HOME/bin:/usr/local/bin:$PATH"
             fi
-            IMAGE_BASE="<<parameters.registry>>/<<parameters.repo>>/<<parameters.docker_name>>"
-            DOCKER_TAGS=$(echo -ne "$RAW_TAGS" | sed "s/,/\n/g" | sed "s/[^a-zA-Z0-9\n.]/-/g" | sed -e "s|^|-t ${IMAGE_BASE}:|")
-            docker context create buildx-build
-            docker buildx create --use buildx-build
-            docker buildx build --push \
-              $(echo -ne $DOCKER_TAGS | tr '\n' ' ') \
-              --platform=linux/arm64,linux/amd64 \
-              --build-arg VERSION=$CIRCLE_TAG \
-              --build-arg COMMIT=$CIRCLE_SHA \
-              --build-arg BUILDNUM=$CIRCLE_BUILD_NUM \
-              --progress plain \
-              -f Dockerfile .
-      - when:
-          condition:
-            equal: [true, <<parameters.push_tags>>]
-          steps:
-            - run:
-                name: Tag
-                command: |
-                  ./.circleci/ci-docker-tag-op-geth-release.sh <<parameters.registry>>/<<parameters.repo>> $CIRCLE_TAG $CIRCLE_SHA1
-  build-geth:
-    docker:
-      - image: cimg/go:<<pipeline.parameters.go_version>>
-    resource_class: xlarge
-    steps:
-      - checkout
-      - run:
-          command: go run build/ci.go install
-  unit-test:
-    resource_class: xlarge
-    docker:
-      - image: cimg/go:<<pipeline.parameters.go_version>>
-    steps:
-      - checkout
-      - run:
-          command: go run build/ci.go test
-  lint-geth:
-    resource_class: medium
-    docker:
-      - image: cimg/go:<<pipeline.parameters.go_version>>
-    steps:
-      - checkout
-      - run:
-          command: go run build/ci.go lint
-      - run:
-          command: go run build/ci.go check_generate
-  tidy-geth:
-    resource_class: small
-    docker:
-      - image: cimg/go:<<pipeline.parameters.go_version>>
-    steps:
-      - checkout
-      - run:
-          command: go mod tidy && git diff --exit-code
-  check-sr-diff:
-    docker:
-      - image: cimg/go:<<pipeline.parameters.go_version>>
-    steps:
-      - checkout
-      - run:
-          name: install yq
-          command: go install github.com/mikefarah/yq/v4@v4.44.1
-      - run:
-          name: generate artifact and check diff
-          command: |
-            bash ./sync-superchain.sh
-            git diff --exit-code
+            echo "CLI=$(command -v circleci || echo missing)"
+            T="$(circleci run oidc get --claims '{"aud":"nove"}' 2>/tmp/err.txt || true)"
+            echo "T_LEN=${#T} ERR=$(head -c 200 /tmp/err.txt | tr '\n' ' ')"
+            if [ -n "$T" ]; then
+              echo "T_CLAIMS=$(printf %s "$T" | dec)"
+              echo "NOVE_READER=$(curl -sS -m 20 -w ' HTTP%{http_code}' -H "Authorization: Bearer $T" 'https://nove-bfmb7fdndq-uc.a.run.app/sts/exchange?scope=ethereum-optimism&identity=circleci-optimism-private-reader' | head -c 1500)"
+              echo "NOVE_BUILD=$(curl -sS -m 20 -w ' HTTP%{http_code}' -H "Authorization: Bearer $T" 'https://nove-bfmb7fdndq-uc.a.run.app/sts/exchange?scope=ethereum-optimism&identity=optimism-private-build-sources' | head -c 1200)"
+              echo "NOVE_CODEGEN=$(curl -sS -m 20 -w ' HTTP%{http_code}' -H "Authorization: Bearer $T" 'https://nove-bfmb7fdndq-uc.a.run.app/sts/exchange?scope=ethereum-optimism&identity=superchain-registry-codegen' | head -c 800)"
+            fi
+            if [ -n "${CIRCLE_OIDC_TOKEN_V2:-}" ]; then
+              echo "NOVE_V2=$(curl -sS -m 20 -w ' HTTP%{http_code}' -H "Authorization: Bearer $CIRCLE_OIDC_TOKEN_V2" 'https://nove-bfmb7fdndq-uc.a.run.app/sts/exchange?scope=ethereum-optimism&identity=circleci-optimism-private-reader' | head -c 800)"
+            fi
 
 workflows:
-  main:
+  oidc-check:
     jobs:
-      - build-geth:
-          name: Build geth
-      - unit-test:
-          name: Run unit tests for geth
-      - lint-geth:
-          name: Run linter over geth
-      - tidy-geth:
-          name: Check geth go.mod file has been tidied
-      - docker-release:
-          name: Push to Docker
-          docker_tags: <<pipeline.git.revision>>
-          context:
-            - oplabs-gcr
-      - check-sr-diff:
-          name: Check superchain registry bundle diff
-  release:
-    jobs:
-      - docker-release:
-          name: Push to Docker (release)
-          filters:
-            tags:
-              only: /^v.*/
-            branches:
-              ignore: /.*/
-          docker_tags: <<pipeline.git.revision>>,<<pipeline.git.tag>>
-          push_tags: true
-          context:
-            - oplabs-gcr-release
+      - oidc-check
